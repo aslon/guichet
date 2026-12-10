@@ -1,0 +1,38 @@
+name: Demande de projet
+description: Créer un projet sur la plateforme (personnes déjà qualifiées)
+title: "Demande de projet"
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Ce formulaire est rempli d'ordinaire par la commande d'initialisation du modèle.
+        Ce dépôt est public : ne collez jamais une clé privée. Les deux derniers champs reçoivent des valeurs scellées, sur une seule ligne.
+        Une demande modifiée ou commentée après son dépôt est refusée.
+  - type: input
+    id: projet
+    attributes:
+      label: Projet
+      description: Minuscules et chiffres, lettre en tête, sans tiret, 2 à 31 caractères.
+    validations:
+      required: true
+  - type: input
+    id: app
+    attributes:
+      label: App
+      description: Minuscules, chiffres, tirets, lettre en tête, 2 à 31 caractères. D'ordinaire le nom du projet.
+    validations:
+      required: true
+  - type: textarea
+    id: scelle-dev
+    attributes:
+      label: Clé scellée dev
+      description: Valeur scellée pour le cluster de dev, sur une seule ligne.
+    validations:
+      required: true
+  - type: textarea
+    id: scelle-prod
+    attributes:
+      label: Clé scellée prod
+      description: Valeur scellée pour le cluster de prod, sur une seule ligne.
+    validations:
+      required: true
