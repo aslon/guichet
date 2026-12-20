@@ -1,0 +1,406 @@
+# Guichet, palier 2 (ADR-066 § 4, ADR-070) : traite chaque demande de projet déposée en issue sur ce dépôt public,
+# sans geste d'Alban. Source dans le dépôt homelab (guichet/depot/), publiée ici par Alban ; vérifiée par
+# tests/github/guichet-depot-workflow.sh.
+#
+#   prépare : jeton de l'App homelab-guichet en lecture seule sur homelab ; attend qu'aucune autre demande ne soit en
+#             cours (une branche guichet/* à la fois), joue scripts/guichet.sh et scripts/guichet-perimetre.sh de
+#             main, rend un patch chiffré. Il ne peut rien écrire.
+#   pousse  : jeton de l'App en écriture (contents, pull_requests) ; n'exécute rien du patch : il l'applique sur main
+#             aux seuls chemins permis, rejoue le périmètre de main, crée guichet/<projet> (le verrou : seule branche
+#             guichet/*, sinon retirée), y commite par l'API (commit signé par GitHub, arbre comparé à l'arbre
+#             local), ouvre la PR, arme sa fusion automatique, attend la fusion. Les checks obligatoires de homelab
+#             (lint, guichet-perimetre) décident.
+#   répond  : jeton de ce dépôt (issues) ; refus ou réussite écrits sur l'issue, qui est fermée. Une panne ne commente
+#             rien (l'issue reste rejouable : guichet.sh refuse une issue commentée) et fait échouer le run.
+#
+# Ce qui le borne :
+#   - issues: opened seul ; le workflow lu est celui de main ; « permissions: {} » en tête ; runner hébergé éphémère
+#     de ce dépôt public, « runs-on » fixe, jamais le LXC ci de homelab ;
+#   - un seul secret, GUICHET_APP_KEY (clé de l'App), dans l'environnement « guichet » limité à main, lu par prépare
+#     et pousse seuls ; jetons réduits par job (permission-*), révoqués en fin de job par l'action ;
+#   - deux actions tierces épinglées par SHA (checkout, create-github-app-token) ; yq par somme de contrôle ;
+#   - aucune expression « ${{ }} » dans un script : les valeurs passent par l'environnement, validées avant usage ;
+#   - dépôt public, journaux publics (le bloc env: de chaque étape y est affiché) : rien de homelab n'y est imprimé
+#     hors le motif d'un refus et le résumé de la demande ; le patch passe chiffré d'un job à l'autre (clé dérivée
+#     de la clé de l'App et du run) ; aucun artefact (audit homelab-security du 15/12/2026).
+#   - pas de groupe concurrency : GitHub n'y garde qu'un run en attente et annule les autres, une rafale d'issues
+#     annulerait des demandes sans réponse. La file tient par la branche guichet/<projet> (attente, puis verrou).
+name: demande
+
+on:
+  issues:
+    types: [opened]
+
+permissions: {}
+
+# « bash -eo pipefail » (même raison que lint.yml de homelab).
+defaults:
+  run:
+    shell: bash
+
+env:
+  HOMELAB: aslon/homelab
+  # Même version que .mise.toml de homelab ; somme SHA-256 de yq_linux_amd64, lue dans le fichier « checksums ».
+  YQ_VERSION: "4.52.4"
+  YQ_SHA256: 0c4d965ea944b64b8fddaf7f27779ee3034e5693263786506ccd1c120f184e8c
+  # Compte de l'App homelab-guichet (App ID 6220276), auteur des commits et des PR du guichet.
+  BOT_NOM: "homelab-guichet[bot]"
+  BOT_COURRIEL: "369146623+homelab-guichet[bot]@users.noreply.github.com"
+
+jobs:
+  prepare:
+    name: prépare (lecture seule)
+    if: github.repository == 'aslon/guichet'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    environment: guichet
+    # Jeton de ce dépôt public, en lecture des issues : lecture de la demande (limite de débit), rien d'autre.
+    permissions:
+      issues: read
+    outputs:
+      resultat: ${{ steps.guichet.outputs.resultat }}
+      motif: ${{ steps.guichet.outputs.motif }}
+      projet: ${{ steps.patch.outputs.projet }}
+      patch: ${{ steps.patch.outputs.patch }}
+      resume: ${{ steps.patch.outputs.resume }}
+    steps:
+      - name: Numéro de la demande
+        env:
+          DEMANDE: ${{ github.event.issue.number }}
+        run: |
+          set -u
+          [[ "$DEMANDE" =~ ^[1-9][0-9]{0,5}$ ]] || { echo "numéro de demande invalide" >&2; exit 1; }
+
+      - name: Jeton de l'App, lecture seule
+        id: jeton
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: "6220276"
+          private-key: ${{ secrets.GUICHET_APP_KEY }}
+          owner: aslon
+          repositories: homelab
+          permission-contents: read
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: aslon/homelab
+          ref: main
+          token: ${{ steps.jeton.outputs.token }}
+          fetch-depth: 0
+          # Jeton en lecture seule : scripts/guichet.sh relit origin/main et les branches guichet/*.
+          persist-credentials: true
+
+      - name: yq épinglé, par somme de contrôle
+        run: |
+          set -u
+          curl -q -fsSL --max-time 60 -o "$RUNNER_TEMP/yq" "https://github.com/mikefarah/yq/releases/download/v${YQ_VERSION}/yq_linux_amd64"
+          echo "${YQ_SHA256}  $RUNNER_TEMP/yq" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/bin"
+          install -m 0755 "$RUNNER_TEMP/yq" "$RUNNER_TEMP/bin/yq"
+          echo "$RUNNER_TEMP/bin" >>"$GITHUB_PATH"
+
+      # Une demande à la fois (décision d'Alban du 14/12/2026) : la précédente a armé sa fusion et rendu la main ; sa
+      # branche disparaît à la fusion. Puis main relue : les plafonds comptent le projet précédent.
+      - name: Une seule demande à la fois, puis main à jour
+        env:
+          ESSAIS: "40"
+          PAUSE: "30"
+        run: |
+          set -u
+          for _ in $(seq 1 "$ESSAIS"); do
+            [ -z "$(git ls-remote --heads origin 'refs/heads/guichet/*')" ] && break
+            sleep "$PAUSE"
+          done
+          [ -z "$(git ls-remote --heads origin 'refs/heads/guichet/*')" ] ||
+            { echo "guichet : une autre demande est en cours depuis plus de $((ESSAIS * PAUSE / 60)) min" >&2; exit 1; }
+          git fetch -q origin main
+          git reset -q --hard origin/main
+
+      - name: Demande lue, contrôlée, écrite dans la copie de travail
+        id: guichet
+        env:
+          DEMANDE: ${{ github.event.issue.number }}
+          GH_TOKEN: ${{ github.token }}
+          GUICHET_PUBLIC: "1"
+        run: |
+          set -u
+          # Lecture de l'API par gh, avec le jeton en lecture de ce dépôt ; même contrat que curl -f (404 = échec).
+          # shellcheck disable=SC2016 # « $1 » est celui du script écrit, pas de cette étape
+          printf '#!/usr/bin/env bash\nexec gh api -H "Accept: application/vnd.github+json" "$1"\n' >"$RUNNER_TEMP/api"
+          chmod +x "$RUNNER_TEMP/api"
+          code=0
+          GUICHET_API="$RUNNER_TEMP/api" scripts/guichet.sh "$DEMANDE" >"$RUNNER_TEMP/guichet.log" 2>&1 || code=$?
+          case "$code" in
+            0)
+              sed -n '/^=== demande/,$p' "$RUNNER_TEMP/guichet.log" >"$RUNNER_TEMP/resume.txt"
+              [ -s "$RUNNER_TEMP/resume.txt" ] || { echo "résumé de la demande absent" >&2; exit 1; }
+              cat "$RUNNER_TEMP/resume.txt"
+              echo "resultat=pret" >>"$GITHUB_OUTPUT" ;;
+            1)
+              motif="$(grep -m1 -E "^demande n° $DEMANDE refusée : " "$RUNNER_TEMP/guichet.log" || true)"
+              [ -n "$motif" ] || { echo "refus sans motif lisible" >&2; exit 1; }
+              echo "$motif"
+              { echo "resultat=refus"; echo "motif=$(printf '%s' "$motif" | base64 -w0)"; } >>"$GITHUB_OUTPUT" ;;
+            *)
+              # Panne (outil, GitHub, copie de travail) : la ligne « guichet : … » seule, rien d'autre de homelab.
+              grep -m1 -E '^guichet : ' "$RUNNER_TEMP/guichet.log" >&2 || echo "guichet : panne (code $code)" >&2
+              exit 1 ;;
+          esac
+
+      - name: Commit local, périmètre, patch
+        id: patch
+        if: steps.guichet.outputs.resultat == 'pret'
+        env:
+          DEMANDE: ${{ github.event.issue.number }}
+          CLE_APP: ${{ secrets.GUICHET_APP_KEY }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -u
+          git add -A
+          projet="$(git diff --cached --name-only --diff-filter=A | sed -nE 's#^gitops/tenants/([a-z][a-z0-9]{1,30})/tenant\.yaml$#\1#p')"
+          [[ "$projet" =~ ^[a-z][a-z0-9]{1,30}$ ]] || { echo "projet de la demande introuvable dans la copie de travail" >&2; exit 1; }
+          git -c user.name="$BOT_NOM" -c user.email="$BOT_COURRIEL" \
+            commit -q -m "feat(equipes): projet $projet, demande n° $DEMANDE du guichet"
+          scripts/guichet-perimetre.sh origin/main HEAD >"$RUNNER_TEMP/perimetre.log" 2>&1 ||
+            { grep -vE '^\[[0-9]/[0-9]\]' "$RUNNER_TEMP/perimetre.log" | head -5 >&2; exit 1; }
+          {
+            echo "projet=$projet"
+            # Chiffré : un output passé par env: est affiché dans le journal public du job qui le lit.
+            echo "patch=$(git diff --binary --no-renames origin/main HEAD |
+              K="$(printf '%s' "$RUN_ID" | openssl dgst -sha256 -hmac "$CLE_APP" -r | cut -d' ' -f1)" \
+              openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:K | base64 -w0)"
+            echo "resume=$(base64 -w0 <"$RUNNER_TEMP/resume.txt")"
+          } >>"$GITHUB_OUTPUT"
+
+  pousse:
+    name: pousse par l'API, PR, fusion automatique
+    needs: prepare
+    if: needs.prepare.outputs.resultat == 'pret'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    environment: guichet
+    permissions: {}
+    outputs:
+      resultat: ${{ steps.attente.outputs.resultat }}
+      pr: ${{ steps.pr.outputs.pr }}
+    steps:
+      - name: Jeton de l'App, écriture
+        id: jeton
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: "6220276"
+          private-key: ${{ secrets.GUICHET_APP_KEY }}
+          owner: aslon
+          repositories: homelab
+          permission-contents: write
+          permission-pull-requests: write
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: aslon/homelab
+          ref: main
+          token: ${{ steps.jeton.outputs.token }}
+          fetch-depth: 0
+          # Le jeton d'écriture ne reste pas dans .git/config : aucune poussée git, tout passe par l'API.
+          persist-credentials: false
+
+      - name: yq épinglé, par somme de contrôle
+        run: |
+          set -u
+          curl -q -fsSL --max-time 60 -o "$RUNNER_TEMP/yq" "https://github.com/mikefarah/yq/releases/download/v${YQ_VERSION}/yq_linux_amd64"
+          echo "${YQ_SHA256}  $RUNNER_TEMP/yq" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/bin"
+          install -m 0755 "$RUNNER_TEMP/yq" "$RUNNER_TEMP/bin/yq"
+          echo "$RUNNER_TEMP/bin" >>"$GITHUB_PATH"
+
+      - name: Patch appliqué aux seuls chemins permis, commit local, périmètre lu sur main
+        env:
+          DEMANDE: ${{ github.event.issue.number }}
+          PROJET: ${{ needs.prepare.outputs.projet }}
+          PATCH: ${{ needs.prepare.outputs.patch }}
+          JETON: ${{ steps.jeton.outputs.token }}
+          CLE_APP: ${{ secrets.GUICHET_APP_KEY }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -u
+          [[ "$DEMANDE" =~ ^[1-9][0-9]{0,5}$ ]] || { echo "numéro de demande invalide" >&2; exit 1; }
+          [[ "$PROJET" =~ ^[a-z][a-z0-9]{1,30}$ ]] || { echo "nom de projet invalide" >&2; exit 1; }
+          printf '%s' "$PATCH" | base64 -d |
+            K="$(printf '%s' "$RUN_ID" | openssl dgst -sha256 -hmac "$CLE_APP" -r | cut -d' ' -f1)" \
+            openssl enc -d -aes-256-cbc -pbkdf2 -pass env:K >"$RUNNER_TEMP/guichet.patch"
+          # Même liste que scripts/guichet-perimetre.sh, qui reste le contrôle complet : ici, un simple filtre.
+          permis=(
+            --include="gitops/tenants/$PROJET/tenant.yaml"
+            --include="gitops/clusters/dev/secrets/sealed/repo-$PROJET.sealed.yaml"
+            --include="gitops/clusters/prod/secrets/sealed/repo-$PROJET.sealed.yaml"
+            --include="gitops/clusters/dev/secrets/sealed/kustomization.yaml"
+            --include="gitops/clusters/prod/secrets/sealed/kustomization.yaml"
+            --include="gitops/components/authentik/membres/blueprint-membres.yaml"
+            --include="gitops/clusters/dev/traefik/values-dev.yaml"
+            --include="gitops/clusters/prod/traefik/values-prod.yaml"
+            --include="lima/argocd-root.yaml"
+          )
+          tous="$(git apply --numstat "$RUNNER_TEMP/guichet.patch" | wc -l)"
+          gardes="$(git apply --numstat "${permis[@]}" "$RUNNER_TEMP/guichet.patch" | wc -l)"
+          [ "$tous" -gt 0 ] && [ "$tous" = "$gardes" ] || { echo "le patch touche un chemin hors de la liste permise" >&2; exit 1; }
+          git apply --index "${permis[@]}" "$RUNNER_TEMP/guichet.patch"
+          git -c user.name="$BOT_NOM" -c user.email="$BOT_COURRIEL" \
+            commit -q -m "feat(equipes): projet $PROJET, demande n° $DEMANDE du guichet"
+          # Branches guichet/* lues comme données, jeton passé à cette seule commande (rien dans .git/config).
+          GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$JETON" | base64 -w0)" \
+            git fetch -q --no-tags --prune origin '+refs/heads/guichet/*:refs/remotes/origin/guichet/*'
+          scripts/guichet-perimetre.sh origin/main HEAD >"$RUNNER_TEMP/perimetre.log" 2>&1 ||
+            { grep -vE '^\[[0-9]/[0-9]\]' "$RUNNER_TEMP/perimetre.log" | head -5 >&2; exit 1; }
+
+      - name: Branche créée, commit par l'API, arbre vérifié
+        env:
+          GH_TOKEN: ${{ steps.jeton.outputs.token }}
+          DEMANDE: ${{ github.event.issue.number }}
+          PROJET: ${{ needs.prepare.outputs.projet }}
+        run: |
+          set -u
+          [[ "$PROJET" =~ ^[a-z][a-z0-9]{1,30}$ ]] || { echo "nom de projet invalide" >&2; exit 1; }
+          autres="$(gh api "repos/$HOMELAB/git/matching-refs/heads/guichet/" --jq 'length')"
+          [ "$autres" = 0 ] || { echo "guichet : une autre branche guichet/* existe : demande en cours" >&2; exit 1; }
+          base="$(git rev-parse origin/main)"
+          gh api -X POST "repos/$HOMELAB/git/refs" -f ref="refs/heads/guichet/$PROJET" -f sha="$base" >/dev/null
+          # Verrou : la branche créée doit être la seule ; deux demandes arrivées ensemble, la seconde se retire.
+          seules="$(gh api "repos/$HOMELAB/git/matching-refs/heads/guichet/" --jq '[.[].ref] | join(" ")')"
+          if [ "$seules" != "refs/heads/guichet/$PROJET" ]; then
+            gh api -X DELETE "repos/$HOMELAB/git/refs/heads/guichet/$PROJET" >/dev/null || true
+            echo "guichet : une autre demande est passée devant : relancer le run" >&2; exit 1
+          fi
+          # Mutation createCommitOnBranch : fichiers ajoutés ou modifiés en entier (base64), supprimés par chemin ;
+          # expectedHeadOid = base, donc rien d'autre ne s'intercale. Corps construit sans interprétation shell.
+          git diff --name-status --no-renames "$base" HEAD >"$RUNNER_TEMP/fichiers.txt"
+          BASE="$base" TITRE="feat(equipes): projet $PROJET, demande n° $DEMANDE du guichet" BRANCHE="guichet/$PROJET" \
+            python3 -I - "$RUNNER_TEMP/fichiers.txt" >"$RUNNER_TEMP/mutation.json" <<'PY'
+          import base64, json, os, subprocess, sys
+          ajouts, retraits = [], []
+          for ligne in open(sys.argv[1], encoding="utf-8").read().splitlines():
+              etat, chemin = ligne.split("\t", 1)
+              if etat in ("A", "M"):
+                  contenu = subprocess.run(["git", "show", "HEAD:" + chemin], check=True, capture_output=True).stdout
+                  ajouts.append({"path": chemin, "contents": base64.b64encode(contenu).decode()})
+              elif etat == "D":
+                  retraits.append({"path": chemin})
+              else:
+                  sys.exit("état de fichier inattendu : " + etat)
+          if not ajouts and not retraits:
+              sys.exit("rien à commiter")
+          requete = ("mutation($input: CreateCommitOnBranchInput!) { createCommitOnBranch(input: $input) "
+                     "{ commit { oid } } }")
+          entree = {"branch": {"repositoryNameWithOwner": os.environ["HOMELAB"], "branchName": os.environ["BRANCHE"]},
+                    "expectedHeadOid": os.environ["BASE"], "message": {"headline": os.environ["TITRE"]},
+                    "fileChanges": {"additions": ajouts, "deletions": retraits}}
+          json.dump({"query": requete, "variables": {"input": entree}}, sys.stdout)
+          PY
+          oid="$(gh api graphql --input "$RUNNER_TEMP/mutation.json" --jq '.data.createCommitOnBranch.commit.oid')"
+          [[ "$oid" =~ ^[0-9a-f]{40}$ ]] || { echo "commit par l'API : réponse inattendue" >&2; exit 1; }
+          # L'arbre écrit par GitHub doit être, à l'octet près, celui que le périmètre a contrôlé.
+          arbre="$(gh api "repos/$HOMELAB/git/commits/$oid" --jq '.tree.sha')"
+          if [ "$arbre" != "$(git rev-parse 'HEAD^{tree}')" ]; then
+            gh api -X DELETE "repos/$HOMELAB/git/refs/heads/guichet/$PROJET" >/dev/null || true
+            echo "l'arbre du commit écrit par l'API diffère de l'arbre contrôlé : branche supprimée" >&2; exit 1
+          fi
+          echo "commit $oid sur guichet/$PROJET, arbre contrôlé"
+
+      - name: PR ouverte, fusion automatique armée
+        id: pr
+        env:
+          GH_TOKEN: ${{ steps.jeton.outputs.token }}
+          DEMANDE: ${{ github.event.issue.number }}
+          PROJET: ${{ needs.prepare.outputs.projet }}
+          RESUME: ${{ needs.prepare.outputs.resume }}
+          ISSUE_URL: ${{ github.event.issue.html_url }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -u
+          resume="$(printf '%s' "$RESUME" | base64 -d)"
+          cat >"$RUNNER_TEMP/corps.md" <<EOF
+          Création du projet \`$PROJET\`, demande n° $DEMANDE du guichet ($ISSUE_URL), par l'App du guichet (palier 2).
+          Fusion automatique armée : les checks obligatoires \`lint\` et \`guichet-perimetre\` décident.
+
+          Ce corps est un résumé : l'onglet des fichiers fait foi.
+
+          \`\`\`
+          $resume
+          \`\`\`
+
+          Run : $RUN_URL
+          EOF
+          url="$(gh pr create --repo "$HOMELAB" --base main --head "guichet/$PROJET" \
+            --title "feat(equipes): projet $PROJET (demande n° $DEMANDE du guichet)" --body-file "$RUNNER_TEMP/corps.md")"
+          n="${url##*/}"
+          [[ "$n" =~ ^[1-9][0-9]*$ ]] || { echo "numéro de PR illisible" >&2; exit 1; }
+          gh pr merge --repo "$HOMELAB" "$n" --auto --squash
+          echo "pr=$n" >>"$GITHUB_OUTPUT"
+          echo "PR n° $n ouverte, fusion automatique armée"
+
+      - name: Attente de la fusion
+        id: attente
+        env:
+          GH_TOKEN: ${{ steps.jeton.outputs.token }}
+          PR: ${{ steps.pr.outputs.pr }}
+          ESSAIS: "60"
+          PAUSE: "30"
+        run: |
+          set -u
+          resultat=attente
+          for _ in $(seq 1 "$ESSAIS"); do
+            etat="$(gh pr view --repo "$HOMELAB" "$PR" --json state,statusCheckRollup \
+              --jq '[.state, ([.statusCheckRollup[]? | select((.conclusion // "") | test("FAILURE|CANCELLED|TIMED_OUT|ACTION_REQUIRED"))] | length | tostring)] | join(" ")')"
+            case "$etat" in
+              "MERGED "*) resultat=fusionnee; break ;;
+              "CLOSED "*) resultat=echec; break ;;
+              "OPEN 0") sleep "$PAUSE" ;;
+              *) resultat=echec; break ;;
+            esac
+          done
+          echo "resultat=$resultat" >>"$GITHUB_OUTPUT"
+          echo "PR n° $PR : $resultat"
+          [ "$resultat" = fusionnee ]
+
+  repond:
+    name: répond sur la demande
+    needs: [prepare, pousse]
+    if: always() && github.repository == 'aslon/guichet'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Réponse écrite, demande fermée
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEPOT: ${{ github.repository }}
+          DEMANDE: ${{ github.event.issue.number }}
+          PREPARE: ${{ needs.prepare.result }}
+          PREPARE_RESULTAT: ${{ needs.prepare.outputs.resultat }}
+          MOTIF: ${{ needs.prepare.outputs.motif }}
+          PROJET: ${{ needs.prepare.outputs.projet }}
+          POUSSE_RESULTAT: ${{ needs.pousse.outputs.resultat }}
+        run: |
+          set -u
+          [[ "$DEMANDE" =~ ^[1-9][0-9]{0,5}$ ]] || { echo "numéro de demande invalide" >&2; exit 1; }
+          corps="$RUNNER_TEMP/reponse.md"
+          if [ "$PREPARE" = success ] && [ "$PREPARE_RESULTAT" = refus ]; then
+            motif="$(printf '%s' "$MOTIF" | base64 -d)"
+            [[ "$motif" =~ ^demande\ n°\ $DEMANDE\ refusée\ :\  ]] || { echo "motif de refus inattendu" >&2; exit 1; }
+            printf '%s\n\nPour une nouvelle tentative, ouvrir une nouvelle demande (celle-ci ne sera pas rejouée).\n' "$motif" >"$corps"
+            gh issue comment "$DEMANDE" --repo "$DEPOT" --body-file "$corps"
+            gh issue close "$DEMANDE" --repo "$DEPOT" --reason "not planned"
+          elif [ "$POUSSE_RESULTAT" = fusionnee ] && [[ "$PROJET" =~ ^[a-z][a-z0-9]{1,30}$ ]]; then
+            printf 'Projet %s créé : son cadre arrive sur dev et prod dans les minutes qui suivent (guide du kit).\n' "\`$PROJET\`" >"$corps"
+            gh issue comment "$DEMANDE" --repo "$DEPOT" --body-file "$corps"
+            gh issue close "$DEMANDE" --repo "$DEPOT" --reason completed
+          elif [ "$POUSSE_RESULTAT" = echec ] || [ "$POUSSE_RESULTAT" = attente ]; then
+            printf "Demande préparée, mais ses contrôles n'ont pas abouti : l'administrateur est prévenu et y répondra ici.\n" >"$corps"
+            gh issue comment "$DEMANDE" --repo "$DEPOT" --body-file "$corps"
+            echo "contrôles de la PR en échec ou trop longs : à lire par Alban" >&2; exit 1
+          else
+            # Panne : rien n'est écrit, la demande reste rejouable (relancer le run) ; le run échoue, Alban est prévenu.
+            echo "panne (prépare : $PREPARE, pousse : ${POUSSE_RESULTAT:-absent}) : rien n'est écrit sur la demande, relancer le run" >&2
+            exit 1
+          fi
