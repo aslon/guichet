@@ -358,19 +358,21 @@ jobs:
           PAUSE: "30"
         run: |
           set -u
-          resultat=attente
+          resultat=attente rates=0
           for _ in $(seq 1 "$ESSAIS"); do
-            etat="$(gh pr view --repo "$HOMELAB" "$PR" --json state,statusCheckRollup \
-              --jq '[.state, ([.statusCheckRollup[]? | select((.conclusion // "") | test("FAILURE|CANCELLED|TIMED_OUT|ACTION_REQUIRED"))] | length | tostring)] | join(" ")')"
+            # L'état seul : le jeton de l'App ne lit pas les checks (lecture refusée par GitHub, demande n° 4 du
+            # 20/12/2026). Un check en échec laisse la PR ouverte : au bout de l'attente, réponse d'attente et run en
+            # échec (Alban prévenu). Une lecture ratée est un nouvel essai, pas une panne.
+            etat="$(gh pr view --repo "$HOMELAB" "$PR" --json state --jq .state 2>/dev/null)" ||
+              { etat=illisible; rates=$((rates + 1)); }
             case "$etat" in
-              "MERGED "*) resultat=fusionnee; break ;;
-              "CLOSED "*) resultat=echec; break ;;
-              "OPEN 0") sleep "$PAUSE" ;;
-              *) resultat=echec; break ;;
+              MERGED) resultat=fusionnee; break ;;
+              CLOSED) resultat=echec; break ;;
+              *) sleep "$PAUSE" ;;
             esac
           done
           echo "resultat=$resultat" >>"$GITHUB_OUTPUT"
-          echo "PR n° $PR : $resultat"
+          echo "PR n° $PR : $resultat ($rates lecture(s) ratée(s))"
           [ "$resultat" = fusionnee ]
 
   repond:
