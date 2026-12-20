@@ -152,6 +152,7 @@ jobs:
         if: steps.guichet.outputs.resultat == 'pret'
         env:
           DEMANDE: ${{ github.event.issue.number }}
+          GH_TOKEN: ${{ github.token }}
           CLE_APP: ${{ secrets.GUICHET_APP_KEY }}
           RUN_ID: ${{ github.run_id }}
         run: |
@@ -161,7 +162,9 @@ jobs:
           [[ "$projet" =~ ^[a-z][a-z0-9]{1,30}$ ]] || { echo "projet de la demande introuvable dans la copie de travail" >&2; exit 1; }
           git -c user.name="$BOT_NOM" -c user.email="$BOT_COURRIEL" \
             commit -q -m "feat(equipes): projet $projet, demande n° $DEMANDE du guichet"
-          scripts/guichet-perimetre.sh origin/main HEAD >"$RUNNER_TEMP/perimetre.log" 2>&1 ||
+          # La demande est relue avec le jeton de ce dépôt (sans jeton : limite de 60 lectures par heure et par
+          # adresse du runner hébergé, souvent déjà épuisée, demande n° 3 du 20/12/2026).
+          GUICHET_API="$RUNNER_TEMP/api" scripts/guichet-perimetre.sh origin/main HEAD >"$RUNNER_TEMP/perimetre.log" 2>&1 ||
             { grep -vE '^\[[0-9]/[0-9]\]' "$RUNNER_TEMP/perimetre.log" | head -5 >&2; exit 1; }
           {
             echo "projet=$projet"
@@ -179,7 +182,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     environment: guichet
-    permissions: {}
+    permissions:
+      issues: read # relecture de la demande par le périmètre ; l'écriture sur homelab vient de l'App
     outputs:
       resultat: ${{ steps.attente.outputs.resultat }}
       pr: ${{ steps.pr.outputs.pr }}
@@ -219,12 +223,16 @@ jobs:
           PROJET: ${{ needs.prepare.outputs.projet }}
           PATCH: ${{ needs.prepare.outputs.patch }}
           JETON: ${{ steps.jeton.outputs.token }}
+          LECTEUR: ${{ github.token }}
           CLE_APP: ${{ secrets.GUICHET_APP_KEY }}
           RUN_ID: ${{ github.run_id }}
         run: |
           set -u
           [[ "$DEMANDE" =~ ^[1-9][0-9]{0,5}$ ]] || { echo "numéro de demande invalide" >&2; exit 1; }
           [[ "$PROJET" =~ ^[a-z][a-z0-9]{1,30}$ ]] || { echo "nom de projet invalide" >&2; exit 1; }
+          # shellcheck disable=SC2016 # « $1 » est celui du script écrit, pas de cette étape
+          printf '#!/usr/bin/env bash\nexec gh api -H "Accept: application/vnd.github+json" "$1"\n' >"$RUNNER_TEMP/api"
+          chmod +x "$RUNNER_TEMP/api"
           printf '%s' "$PATCH" | base64 -d |
             K="$(printf '%s' "$RUN_ID" | openssl dgst -sha256 -hmac "$CLE_APP" -r | cut -d' ' -f1)" \
             openssl enc -d -aes-256-cbc -pbkdf2 -pass env:K >"$RUNNER_TEMP/guichet.patch"
@@ -250,7 +258,10 @@ jobs:
           GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader \
             GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$JETON" | base64 -w0)" \
             git fetch -q --no-tags --prune origin '+refs/heads/guichet/*:refs/remotes/origin/guichet/*'
-          scripts/guichet-perimetre.sh origin/main HEAD >"$RUNNER_TEMP/perimetre.log" 2>&1 ||
+          # Demande relue avec le jeton en lecture de ce dépôt (LECTEUR) ; ni le jeton de l'App ni sa clé ne passent
+          # au périmètre et à ses gardes.
+          env -u JETON -u CLE_APP GH_TOKEN="$LECTEUR" GUICHET_API="$RUNNER_TEMP/api" \
+            scripts/guichet-perimetre.sh origin/main HEAD >"$RUNNER_TEMP/perimetre.log" 2>&1 ||
             { grep -vE '^\[[0-9]/[0-9]\]' "$RUNNER_TEMP/perimetre.log" | head -5 >&2; exit 1; }
 
       - name: Branche créée, commit par l'API, arbre vérifié
